@@ -759,9 +759,19 @@ function joinGame(code, name, token) {
     $("homeMsg").textContent = "Connection problem: " + e.type;
   });
 }
+let joinTimer = null;
 function connectHost() {
   const c = peer.connect(PREFIX + roomCode, { reliable: true });
+  clearTimeout(joinTimer);
+  if (!joined) joinTimer = setTimeout(() => {   // never stay stuck on "Joining..."
+    if (joined || c.open) return;
+    try { c.close(); } catch {}
+    if (++retries <= 2) { $("homeMsg").textContent = "Still joining... (try " + (retries + 1) + " of 3)"; connectHost(); return; }
+    retries = 0; peer.destroy();
+    $("homeMsg").textContent = "Couldn't connect to the teacher's game. This Wi-Fi may be blocking it. Try again, or switch to phone data.";
+  }, 12000);
   c.on("open", () => {
+    clearTimeout(joinTimer);
     hostConn = c; retries = 0; $("netwarn").classList.add("hide");
     c.send({ t: "join", name: myName, token: myToken });
     if (!joined) { joined = true; show("lobby"); }
