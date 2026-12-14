@@ -203,11 +203,12 @@
 <div class="netwarn hide" id="netwarn">Connection lost, reconnecting...</div>
 <div class="credit">Founded by <a href="https://mybusinesspreps.com" target="_blank" rel="noopener">MyBusinessPreps</a></div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/13.5.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/13.5.0/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
 <script src="cards.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
-const PREFIX = "faith-tower-rush-";
 const TEAM_STYLES = [
   ["Lions", "#ef4452"], ["Eagles", "#3f8cff"], ["Doves", "#4fd05a"], ["Lambs", "#a64df5"],
   ["Arks", "#ff9a2e"], ["Stars", "#e3b400"], ["Shepherds", "#18b8a8"], ["Fishers", "#ff5fa8"],
@@ -242,8 +243,8 @@ const FALLACIES = [
 ];
 const SHORT_TERMS = () => CARDS.map(c => c.t).filter(t => /^[A-Za-z ]{4,14}$/.test(t));
 
-let peer, isHost = false, myId = null, myName = "";
-let conns = {}, hostConn = null;
+let isHost = false, myId = null, myName = "";
+let conns = {};
 let players = {};   // teacher: id -> {name}
 let teams = [];     // teacher: [{name,color,members,step,streak,power,q,lock,recent,mini}]
 let goal = 15, miniEvery = 4, running = false, mode = "tower", tiles = [], endsAt = 0, clockTimer = null;
@@ -322,8 +323,33 @@ function enabledMinis() { return [...document.querySelectorAll("#miniPick input:
 function setTempo(maxStep) { tempo = 116 + Math.round(34 * Math.min(1, maxStep / goal)); }
 
 // ===================== networking =====================
+// Messages go through Firebase Realtime Database (plain web traffic, works on school Wi-Fi).
+// rooms/CODE/host            teacher status {on, ts, gen}
+// rooms/CODE/in/<key>        student -> teacher {f: studentId, m: json}
+// rooms/CODE/out/<id>/<key>  teacher -> one student (json)
+// rooms/CODE/here/<id>       student is online (removed by the server when they drop)
+let db = null, room = null;
+function fb() {
+  if (!db) { firebase.initializeApp(FIREBASE_CONFIG); db = firebase.database(); }
+  return db;
+}
+const pack = (m) => JSON.stringify(m);
+let subs = [];
+function listen(ref, ev, cb) { ref.on(ev, cb); subs.push([ref, ev, cb]); }
+function unlisten() { for (const [r, e, c] of subs) r.off(e, c); subs = []; }
+function studentConn(id) {
+  return {
+    open: true,
+    send(msg) { if (this.open) room.child("out/" + id).push(pack(msg)); },
+    close() { if (!this.open) return; this.open = false; room.child("here/" + id).remove(); setTimeout(() => room.child("out/" + id).remove(), 5000); },
+  };
+}
 function deliver(id, msg) { if (conns[id]?.open) conns[id].send(msg); }
-function toStudents(msg) { for (const id in conns) deliver(id, msg); }
+function toStudents(msg) {
+  const up = {}, j = pack(msg);
+  for (const id in conns) if (conns[id].open) up["out/" + id + "/" + room.push().key] = j;
+  if (Object.keys(up).length) room.update(up);
+}
 function toTeam(t, msg) { for (const id of t.members) deliver(id, msg); }
 
 // ===================== teacher =====================
@@ -331,39 +357,58 @@ let slots = {}, banned = new Set(), hostCode = "";   // slots: token -> {name, t
 const SESSION_MS = 3 * 60 * 60 * 1000;
 $("hostBtn").onclick = () => { localStorage.removeItem("ffsHost"); startHosting(code4(), null); };
 
-function startHosting(code, saved, tries = 0) {
+function studentGone(id) {
+  if (!conns[id]) return;
+  conns[id].open = false;
+  if (!players[id]) { delete conns[id]; return; }
+  syncSlots();
+  const name = players[id]?.name;
+  delete conns[id]; delete players[id];
+  for (const t of teams) t.members = t.members.filter(x => x !== id);
+  teams = running ? teams : teams.filter(t => t.members.length || mode !== "boat");
+  if (running) { log(`${name || "A student"} left`); pushState(); } else drawLobby();
+}
+async function startHosting(code, saved, tries = 0) {
   audio(); startMusic();
-  isHost = true; hostCode = code; document.body.classList.add("teacher");
+  isHost = true; document.body.classList.add("teacher");
   $("homeMsg").textContent = saved ? "Reopening your game..." : "Creating room...";
-  peer = new Peer(PREFIX + code);
-  peer.on("open", (id) => {
-    myId = id;
+  try {
+    fb();
+    if (!saved) {   // make sure nobody else is using this code right now
+      const h = (await withTimeout(db.ref("rooms/" + code + "/host").get(), 12000)).val();
+      if (h && (h.on || Date.now() - h.ts < SESSION_MS) && tries < 10) return startHosting(code4(), null, tries + 1);
+    }
+    hostCode = code; room = db.ref("rooms/" + code);
+    await withTimeout(room.update(saved ? { in: null, out: null } : { in: null, out: null, here: null }), 12000);   // keep who is online when the teacher reloads
+    const hostRef = room.child("host"), gen = Math.random().toString(36).slice(2);
+    listen(db.ref(".info/connected"), "value", (v) => {
+      if (!v.val()) return;
+      hostRef.onDisconnect().update({ on: false });
+      hostRef.set({ on: true, ts: firebase.database.ServerValue.TIMESTAMP, gen });
+    });
+    listen(room.child("in"), "child_added", (snap) => {
+      const v = snap.val(); snap.ref.remove();
+      let m; try { m = JSON.parse(v.m); } catch { return; }
+      const id = String(v.f || "");
+      if (!id) return;
+      if (!conns[id]) { if (m.t !== "join") return; conns[id] = studentConn(id); }
+      else if (m.t === "join" && players[id]) {   // same student saying hello again after a wifi blip
+        syncSlots(); delete players[id];
+        for (const t of teams) t.members = t.members.filter(x => x !== id);
+      }
+      hostReceive(id, m);
+    });
+    listen(room.child("here"), "child_removed", (snap) => studentGone(snap.key));
+    myId = "teacher";
     $("codeShow").textContent = code; $("tCode2").textContent = "Room code: " + code;
     show("teacher");
     if (saved) restoreHost(saved); else makeTeams();
-  });
-  peer.on("connection", (c) => {
-    c.on("data", (m) => hostReceive(c.peer, m));
-    c.on("close", () => {
-      if (!players[c.peer]) { delete conns[c.peer]; return; }
-      syncSlots();
-      const name = players[c.peer]?.name;
-      delete conns[c.peer]; delete players[c.peer];
-      for (const t of teams) t.members = t.members.filter(x => x !== c.peer);
-      teams = running ? teams : teams.filter(t => t.members.length || mode !== "boat");
-      if (running) { log(`${name || "A student"} left`); pushState(); } else drawLobby();
-    });
-    conns[c.peer] = c;
-  });
-  peer.on("disconnected", () => { if (!peer.destroyed) peer.reconnect(); });
-  peer.on("error", (e) => {
-    if (e.type === "unavailable-id" && saved && tries < 25) { // the old page still holds the code for a few seconds
-      $("homeMsg").textContent = "Reopening your game... (waiting for the old page to let go)";
-      peer.destroy(); setTimeout(() => startHosting(code, saved, tries + 1), 3000); return;
-    }
-    $("homeMsg").textContent = e.type === "unavailable-id" ? "Try again (code taken)." : "Connection problem: " + e.type;
-  });
+  } catch (e) {
+    $("homeMsg").textContent = "Couldn't create the game. Check the internet connection and try again.";
+    console.error(e);
+  }
 }
+function withTimeout(p, ms) { return Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timeout")), ms))]); }
 
 // ---- saving the teacher's game so a reload can pick it back up ----
 function syncSlots() {
@@ -740,56 +785,57 @@ $("joinBtn").onclick = () => {
   joinGame(code, name, Math.random().toString(36).slice(2) + Date.now().toString(36));
 };
 
-let joined = false, retries = 0, retryTimer = null, roomCode = "", myToken = "";
+let joined = false, roomCode = "", myToken = "", joinTimer = null, hostGen = null, lostTimer = null;
 function joinGame(code, name, token) {
   myName = name; roomCode = code; myToken = token; joined = false; kicked = false;
   localStorage.ffsName = name;
   localStorage.ffsPlayer = JSON.stringify({ code, name, token, ts: Date.now() });
   $("muteBtn").classList.add("hide"); // music only plays on the teacher's screen
   $("homeMsg").textContent = "Joining...";
-  peer = new Peer();
-  peer.on("open", (id) => { myId = id; connectHost(); });
-  peer.on("disconnected", () => { if (!peer.destroyed) peer.reconnect(); });
-  peer.on("error", (e) => {
-    if (e.type === "peer-unavailable") {
-      if (joined) return scheduleRetry();           // teacher's page is reloading: keep trying
-      $("homeMsg").textContent = "No game with that code."; return;
-    }
-    if (joined) return scheduleRetry();
-    $("homeMsg").textContent = "Connection problem: " + e.type;
-  });
-}
-let joinTimer = null;
-function connectHost() {
-  const c = peer.connect(PREFIX + roomCode, { reliable: true });
-  clearTimeout(joinTimer);
-  if (!joined) joinTimer = setTimeout(() => {   // never stay stuck on "Joining..."
-    if (joined || c.open) return;
-    try { c.close(); } catch {}
-    if (++retries <= 2) { $("homeMsg").textContent = "Still joining... (try " + (retries + 1) + " of 3)"; connectHost(); return; }
-    retries = 0; peer.destroy();
-    $("homeMsg").textContent = "Couldn't connect to the teacher's game. This Wi-Fi may be blocking it. Try again, or switch to phone data.";
-  }, 12000);
-  c.on("open", () => {
+  if (room) { unlisten(); room = null; }
+  fb();
+  withTimeout(db.ref("rooms/" + code + "/host").get(), 15000).then((snap) => {
+    const h = snap.val();
+    if (!h || (!h.on && Date.now() - h.ts > SESSION_MS)) { $("homeMsg").textContent = "No game with that code."; return; }
+    room = db.ref("rooms/" + code);
+    myId = room.child("in").push().key;
+    const hereRef = room.child("here/" + myId);
+    listen(db.ref(".info/connected"), "value", (v) => {
+      if (!room) return;
+      if (!v.val()) { if (joined) $("netwarn").classList.remove("hide"); return; }
+      hereRef.onDisconnect().remove();
+      hereRef.set(true);
+      if (joined) sayJoin();                       // back online: tell the teacher we're here again
+    });
+    listen(room.child("out/" + myId), "child_added", (s2) => {
+      s2.ref.remove();
+      let m; try { m = JSON.parse(s2.val()); } catch { return; }
+      if (!joined && m.t !== "kicked") { joined = true; clearTimeout(joinTimer); show("lobby"); }
+      $("netwarn").classList.add("hide");
+      handle(m);
+      if (kicked) { unlisten(); hereRef.remove(); room = null; }
+    });
+    listen(room.child("host"), "value", (s3) => {   // the teacher's page closed or reloaded
+      const hv = s3.val(); if (!hv || !joined) { hostGen = hv && hv.gen; return; }
+      clearTimeout(lostTimer);
+      if (!hv.on) {
+        $("netwarn").classList.remove("hide");
+        lostTimer = setTimeout(() => { if (room) { unlisten(); room = null; } show("home"); $("netwarn").classList.add("hide"); $("homeMsg").textContent = "Couldn't reach the game. Ask your teacher if it's still running."; showResume(); }, 3 * 60 * 1000);
+      } else if (hv.gen !== hostGen) { hostGen = hv.gen; room.child("here/" + myId).set(true); sayJoin(); }
+    });
+    sayJoin();
     clearTimeout(joinTimer);
-    hostConn = c; retries = 0; $("netwarn").classList.add("hide");
-    c.send({ t: "join", name: myName, token: myToken });
-    if (!joined) { joined = true; show("lobby"); }
-  });
-  c.on("data", handle);
-  c.on("close", () => {
-    if (c !== hostConn) return;
-    if (kicked) return;
-    $("netwarn").classList.remove("hide");        // lost the teacher: keep the screen, try to get back in
-    scheduleRetry();
+    joinTimer = setTimeout(() => {
+      if (joined) return;
+      if (room) { unlisten(); room = null; }
+      $("homeMsg").textContent = "The teacher's game didn't answer. Make sure the teacher's screen is open, then try again.";
+    }, 15000);
+  }).catch((e) => {
+    console.error(e);
+    $("homeMsg").textContent = "Couldn't connect. Check your internet and try again.";
   });
 }
-function scheduleRetry() {
-  clearTimeout(retryTimer);
-  if (++retries > 60) { $("netwarn").classList.add("hide"); show("home"); $("homeMsg").textContent = "Couldn't reach the game. Ask your teacher if it's still running."; showResume(); return; }
-  $("netwarn").classList.remove("hide");
-  retryTimer = setTimeout(() => { if (peer.destroyed) return; if (peer.disconnected) peer.reconnect(); connectHost(); }, 3000);
-}
+function sayJoin() { room && room.child("in").push({ f: myId, m: pack({ t: "join", name: myName, token: myToken }) }); }
 
 // ---- rejoin box on the start screen (with a way to skip it) ----
 function showResume() {
@@ -809,7 +855,7 @@ function showResume() {
     $("rhSkip").onclick = () => { localStorage.removeItem("ffsHost"); showResume(); };
   }
 }
-function sendHost(msg) { hostConn?.open && hostConn.send(msg); }
+function sendHost(msg) { if (room && joined && !kicked) room.child("in").push({ f: myId, m: pack(msg) }); }
 
 function winHtml(m) {
   if (!m.team) {
